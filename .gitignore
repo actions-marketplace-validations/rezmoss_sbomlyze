@@ -33,3 +33,16 @@ go.work.sum
 vendor
 dist
 .DS_Store
+
+# Hugo build artifacts (site/)
+site/public/
+site/resources/
+site/.hugo_build.lock
+# website: written by internal/tools/sitegen and the site workflow
+site/data/gen/
+site/content/changelog.md
+site/content/json-reference.md
+site/static/examples/
+site/content/examples/
+site/public/
+site/resources/

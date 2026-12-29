@@ -42,19 +42,14 @@ func TestDetectDuplicates(t *testing.T) {
 		}
 	})
 
-	t.Run("detects same version duplicates", func(t *testing.T) {
+	t.Run("one version at several locations is not a duplicate", func(t *testing.T) {
 		comps := []sbom.Component{
-			{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21"},
-			{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21"},
+			{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21", Locations: []string{"/a/package-lock.json"}},
+			{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21", Locations: []string{"/b/package-lock.json"}},
 		}
 
-		dups := DetectDuplicates(comps)
-
-		if len(dups) != 1 {
-			t.Errorf("expected 1 duplicate group, got %d", len(dups))
-		}
-		if len(dups) > 0 && len(dups[0].Versions) != 1 {
-			t.Errorf("expected 1 unique version, got %d", len(dups[0].Versions))
+		if dups := DetectDuplicates(comps); len(dups) != 0 {
+			t.Errorf("expected 0 duplicate groups, got %+v", dups)
 		}
 	})
 
@@ -205,4 +200,32 @@ func TestDetectCollisions(t *testing.T) {
 			t.Errorf("expected hash_mismatch reason, got %s", collisions[0].Reason)
 		}
 	})
+}
+
+func TestDetectCollisions_CaseByEcosystem(t *testing.T) {
+	npm := []sbom.Component{
+		{ID: "pkg:npm/jsonstream", Name: "JSONStream", Version: "1.0.0"},
+		{ID: "pkg:npm/jsonstream", Name: "jsonstream", Version: "1.0.1"},
+	}
+	if c := DetectCollisions(npm); len(c) != 0 {
+		t.Errorf("npm names are case-insensitive, got %+v", c)
+	}
+	golang := []sbom.Component{
+		{ID: "ref:x", Name: "github.com/Foo/bar", Version: "v1"},
+		{ID: "ref:x", Name: "github.com/foo/bar", Version: "v2"},
+	}
+	if c := DetectCollisions(golang); len(c) != 1 || c[0].Reason != "name_mismatch" {
+		t.Errorf("case-only Go name difference is a collision, got %+v", c)
+	}
+}
+
+func TestBuildDependencyGraph_SharedIDUnion(t *testing.T) {
+	comps := []sbom.Component{
+		{ID: "pkg:npm/a", Dependencies: []string{"pkg:npm/c", "pkg:npm/b"}},
+		{ID: "pkg:npm/a", Dependencies: []string{"pkg:npm/b", "pkg:npm/d"}},
+	}
+	g := BuildDependencyGraph(comps)
+	if got := g["pkg:npm/a"]; len(got) != 3 || got[0] != "pkg:npm/b" || got[2] != "pkg:npm/d" {
+		t.Errorf("graph = %v", got)
+	}
 }

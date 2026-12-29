@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/rezmoss/sbomlyze/internal/analysis"
 	"github.com/rezmoss/sbomlyze/internal/cli"
@@ -37,7 +40,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	opts := cli.ParseArgs(os.Args)
+	opts, err := cli.ParseArgs(os.Args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "err: %v\n", err)
+		os.Exit(1)
+	}
 
 	stdinInputs := 0
 	for _, path := range opts.Files {
@@ -85,7 +92,7 @@ func main() {
 		comps = sbom.NormalizeComponents(comps)
 
 		var w *os.File
-		if opts.OutputFile != "" {
+		if opts.OutputFile != "" && opts.OutputFile != "-" {
 			w, err = os.Create(opts.OutputFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "err: create output: %v\n", err)
@@ -107,6 +114,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	if err := validateOutputFormat(opts.Format, len(opts.Files) == 1); err != nil {
+		fmt.Fprintf(os.Stderr, "err: %v\n", err)
+		os.Exit(1)
+	}
+
 	parseOpts := cli.ParseOptions{Strict: opts.Strict}
 
 	if len(opts.Files) == 1 {
@@ -123,20 +135,23 @@ func main() {
 
 		spin.Start("Analyzing...")
 		comps = sbom.NormalizeComponents(comps)
-		stats := analysis.ComputeStats(comps)
+		// file/OS entries are evidence, not pkgs
+		stats := analysis.ComputeStats(sbom.PackageComponents(comps))
 		findings := analysis.ComputeSingleFindings(stats, sbomInfo, comps)
 		spin.Done("Done")
 
 		if opts.Interactive {
-			if err := tui.Run(comps, stats, sbomInfo); err != nil {
+			var warnings []string
+			for _, w := range parseOpts.Warnings {
+				warnings = append(warnings, w.Message)
+			}
+			if err := tui.Run(comps, stats, sbomInfo, warnings); err != nil {
 				fmt.Fprintf(os.Stderr, "err: interactive mode: %v\n", err)
 				os.Exit(1)
 			}
+			cli.PrintWarnings(parseOpts.Warnings) // stays visible after alt screen
 			return
 		}
-
-		p := pager.Start(opts.NoPager)
-		defer p.Stop()
 
 		// Load policy when given so path/parse errors surface
 		var pol policy.Policy
@@ -152,7 +167,13 @@ func main() {
 				fmt.Fprintf(os.Stderr, "err: parse policy: %v\n", err)
 				os.Exit(1)
 			}
+			if rules := policy.DiffOnlyRules(pol); len(rules) > 0 {
+				fmt.Fprintf(os.Stderr, "warning: diff-only policy rules ignored: %s\n", strings.Join(rules, ", "))
+			}
 		}
+
+		p := pager.Start(opts.NoPager) // after policy errors, which exit
+		defer p.Stop()
 
 		// Evaluate on --compliance, or when policy has score thresholds (so
 		// they can't be skipped by omitting the flag). Shown only on --compliance.
@@ -174,12 +195,14 @@ func main() {
 				Info       sbom.SBOMInfo        `json:"info"`
 				Findings   analysis.KeyFindings `json:"findings"`
 				Stats      analysis.Stats       `json:"stats"`
+				Violations []policy.Violation   `json:"violations,omitempty"`
 				Compliance *compliance.Report   `json:"compliance,omitempty"`
 				Warnings   []cli.ParseWarning   `json:"warnings,omitempty"`
 			}{
 				Info:       sbomInfo,
 				Findings:   findings,
 				Stats:      stats,
+				Violations: complianceViolations,
 				Compliance: complianceReport,
 				Warnings:   parseOpts.Warnings,
 			}
@@ -192,6 +215,7 @@ func main() {
 			}
 		case "html":
 			fmt.Println(output.GenerateHTMLStatsWithCompliance(stats, sbomInfo, findings, complianceReport))
+			cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings) // html can't carry them
 		default:
 			output.PrintSingleScanContext(sbomInfo)
 			output.PrintKeyFindings(findings)
@@ -211,6 +235,7 @@ func main() {
 			}
 			output.PrintViolationsTo(w, complianceViolations)
 			if policy.HasErrors(complianceViolations) {
+				p.Stop() // os.Exit skips defer; stop pager first
 				os.Exit(1)
 			}
 		}
@@ -244,7 +269,9 @@ func main() {
 	comps2 = sbom.NormalizeComponents(comps2)
 
 	overview := analysis.ComputeDiffOverview(file1, file2, comps1, comps2, info1, info2)
-	result := analysis.DiffComponents(comps1, comps2)
+	result := analysis.DiffSBOMsWithRoots(comps1, comps2, info1.Files, info2.Files, info1.Root, info2.Root)
+	result.SourceChange = analysis.SourceChangeOf(info1, info2)
+	result.OSChange = analysis.OSChangeOf(info1, info2)
 	analysis.ComputePackageSamples(&result)
 	findings := analysis.ComputeKeyFindings(result, overview)
 	spin.Done("Done")
@@ -319,6 +346,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "err: encode SARIF: %v\n", err)
 			os.Exit(1)
 		}
+		cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings)
 
 	case "junit":
 		junit := output.GenerateJUnit(result, violations)
@@ -329,15 +357,18 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(xml.Header + string(out))
+		cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings)
 
 	case "markdown", "md":
 		fmt.Println(output.GenerateMarkdownWithOverviewAndCompliance(result, violations, overview, findings, complianceReport))
+		cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings)
 
 	case "html":
 		fmt.Println(output.GenerateHTMLWithCompliance(result, violations, overview, findings, complianceReport))
+		cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings)
 
 	case "patch":
-		patch := output.GenerateJSONPatch(result)
+		patch := output.GenerateJSONPatch(result, comps1, comps2)
 		out, err := json.MarshalIndent(patch, "", "  ")
 		if err != nil {
 			p.Stop()
@@ -345,6 +376,7 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(string(out))
+		cli.PrintWarningsTo(os.Stderr, parseOpts.Warnings)
 
 	default: // text
 		output.PrintDiffOverview(overview)
@@ -361,7 +393,7 @@ func main() {
 
 	p.Stop()
 
-	hasDiff := len(result.Added) > 0 || len(result.Removed) > 0 || len(result.Changed) > 0
+	hasDiff := result.HasChanges()
 	hasPolicyErrors := policy.HasErrors(violations)
 	if hasDiff || hasPolicyErrors {
 		os.Exit(1)
@@ -371,18 +403,50 @@ func main() {
 func parseFileWithOptionsAndInfo(path string, opts *cli.ParseOptions) ([]sbom.Component, sbom.SBOMInfo, error) {
 	comps, info, err := parseInputWithInfo(path)
 	if err != nil {
-		if opts.Strict {
+		// unreadable input: always fatal, never a warning
+		var readErr readInputError
+		if opts.Strict || errors.As(err, &readErr) {
 			return nil, sbom.SBOMInfo{}, err
 		}
 		opts.AddWarning(path, err.Error(), "")
+		// partial parse: keep what was read
+		if skipped := (*sbom.SkippedError)(nil); errors.As(err, &skipped) {
+			return comps, info, nil
+		}
 		return []sbom.Component{}, sbom.SBOMInfo{}, nil
 	}
 	return comps, info, nil
 }
 
+// readInputError: read failed, not parse
+type readInputError struct{ error }
+
+func (e readInputError) Unwrap() error { return e.error }
+
 func parseInputWithInfo(path string) ([]sbom.Component, sbom.SBOMInfo, error) {
+	var data []byte
+	var err error
 	if path == "-" {
-		return sbom.ParseReaderWithInfo(os.Stdin)
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(path)
 	}
-	return sbom.ParseFileWithInfo(path)
+	if err != nil {
+		return nil, sbom.SBOMInfo{}, readInputError{err}
+	}
+	return sbom.ParseDataWithInfo(data)
+}
+
+func validateOutputFormat(format string, singleSBOM bool) error {
+	switch format {
+	case "text", "json", "html":
+		return nil
+	case "sarif", "junit", "markdown", "md", "patch":
+		if singleSBOM {
+			return fmt.Errorf("output format %q requires two SBOMs", format)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown output format %q (supported: text, json, sarif, junit, markdown (md), html, patch)", format)
+	}
 }

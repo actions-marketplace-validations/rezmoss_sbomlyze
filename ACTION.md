@@ -8,7 +8,7 @@ run an SBOM generator or execute repository-provided commands.
 ## Recommended workflow
 
 Pin all Actions to full commit SHAs. The SBOMlyze SHA below is the published
-`v0.5.0` Action. The binary version defaults to the same release.
+`v0.8.0` Action. The binary version defaults to the same release.
 
 ```yaml
 name: SBOM drift
@@ -31,7 +31,7 @@ jobs:
       # Generate or commit the head SBOM in a separate, reviewed step. SBOMlyze
       # deliberately does not accept or execute generator commands.
       - id: sbomlyze
-        uses: rezmoss/sbomlyze@8aca73bfd9d51a1634d6e897984f4e2702206dde # v0.5.0
+        uses: rezmoss/sbomlyze@17b5478ba5054544277dbc27687e69723d065275 # v0.8.0
         with:
           sbom-path: build/sbom.cdx.json
           policy: .github/sbom-policy.json
@@ -62,11 +62,12 @@ the SBOMlyze Job Summary remains available.
 | `baseline-url` | for `url` | — | Public HTTPS URL; credentials and the GitHub token are never forwarded. |
 | `baseline-path` | no | `base-sbom-path` | Repository-relative workspace file used by `baseline: file`. |
 | `policy` | no | — | Repository-relative SBOMlyze JSON policy. |
+| `policy-source` | no | `base` | On pull requests, read `policy` from the base commit (`base`) or the checked-out pull request (`workspace`). |
 | `comment` | no | `false` | Create or update one PR comment. |
 | `github-token` | no | `github.token` | Token used for provenance, comments, release assets, and workflow artifacts. |
 | `sarif` | no | `false` | Generate `report-sarif`. |
 | `fail-on` | no | `policy` | `policy`, `integrity-drift`, `any-change`, or `never`. |
-| `version` | no | `v0.5.0` | Exact binary release; floating values such as `latest` are rejected. |
+| `version` | no | `v0.8.0` | Exact binary release; floating values such as `latest` are rejected. |
 
 ## Baseline providers
 
@@ -164,7 +165,7 @@ permissions:
 
 steps:
   - id: sbomlyze
-    uses: rezmoss/sbomlyze@8aca73bfd9d51a1634d6e897984f4e2702206dde # v0.5.0
+    uses: rezmoss/sbomlyze@17b5478ba5054544277dbc27687e69723d065275 # v0.8.0
     with:
       sbom-path: build/sbom.cdx.json
       comment: true
@@ -180,6 +181,11 @@ failures, and the Job Summary remains available. Do not use
 
 - SBOM, policy, and baseline paths must stay inside the repository; absolute
   paths, traversal, symlink escape, and unsafe archive entries are rejected.
+- On pull requests the policy is read from the base commit, so a pull request
+  cannot weaken the rules it is checked against. This needs the base commit in
+  the checkout (`fetch-depth: 0`). A policy that does not exist at the base yet
+  is read from the pull request. Set `policy-source: workspace` to always use
+  the checked-out copy.
 - Head, baseline, and policy files are limited to 50 MiB. Command output,
   downloads, comments, and summaries have separate bounded limits.
 - The exact release archive and `checksums.txt` are downloaded only over HTTPS

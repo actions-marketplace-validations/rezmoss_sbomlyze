@@ -1,7 +1,11 @@
 package sbom
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -297,9 +301,12 @@ func TestParseCycloneDX_ComplexLicenses(t *testing.T) {
 				t.Errorf("expected 3 licenses for multi-license-pkg, got %d: %v", len(c.Licenses), c.Licenses)
 			}
 		case "no-id-license-pkg":
-			// license.name without license.id should not be extracted
-			if len(c.Licenses) != 0 {
-				t.Errorf("expected 0 licenses for no-id-license-pkg, got %d: %v", len(c.Licenses), c.Licenses)
+			// license.name kept as declared non-SPDX license
+			if len(c.Licenses) != 1 || c.Licenses[0] != "Some Custom License" {
+				t.Errorf("expected [Some Custom License] for no-id-license-pkg, got %v", c.Licenses)
+			}
+			if len(c.NonSPDXLicenses) != 1 {
+				t.Errorf("expected license.name marked non-SPDX, got %v", c.NonSPDXLicenses)
 			}
 		case "no-license-pkg":
 			if len(c.Licenses) != 0 {
@@ -486,5 +493,135 @@ func TestParseCycloneDX_LicenseExpressions(t *testing.T) {
 	}
 	if len(got["mixed"]) != 2 {
 		t.Errorf("mixed: expected id + expression = 2 licenses, got %v", got["mixed"])
+	}
+}
+
+func TestParseCycloneDX_NestedComponents(t *testing.T) {
+	jsonDoc := []byte(`{
+  "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+  "components": [
+    {"type": "library", "name": "parent", "version": "1.0", "bom-ref": "parent",
+     "components": [
+       {"type": "library", "name": "child", "version": "2.0", "bom-ref": "child",
+        "licenses": [{"license": {"id": "AGPL-3.0-only"}}],
+        "components": [{"type": "library", "name": "grandchild", "version": "3.0", "bom-ref": "grandchild"}]}
+     ]}
+  ],
+  "dependencies": [{"ref": "parent", "dependsOn": ["child"]}, {"ref": "child", "dependsOn": ["grandchild"]}]
+}`)
+	xmlDoc := []byte(`<?xml version="1.0"?>
+<bom xmlns="http://cyclonedx.org/schema/bom/1.5" version="1">
+  <components>
+    <component type="library" bom-ref="parent"><name>parent</name><version>1.0</version>
+      <components>
+        <component type="library" bom-ref="child"><name>child</name><version>2.0</version>
+          <licenses><license><id>AGPL-3.0-only</id></license></licenses>
+          <components>
+            <component type="library" bom-ref="grandchild"><name>grandchild</name><version>3.0</version></component>
+          </components>
+        </component>
+      </components>
+    </component>
+  </components>
+</bom>`)
+	for name, parse := range map[string]func() ([]Component, error){
+		"json": func() ([]Component, error) { return ParseCycloneDX(jsonDoc) },
+		"xml":  func() ([]Component, error) { return ParseCycloneDXXML(xmlDoc) },
+	} {
+		comps, err := parse()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(comps) != 3 {
+			t.Fatalf("%s: expected parent, child and grandchild, got %d components", name, len(comps))
+		}
+		byName := map[string]Component{}
+		for _, c := range comps {
+			byName[c.Name] = c
+		}
+		child := byName["child"]
+		if child.Version != "2.0" || len(child.Licenses) != 1 || child.Licenses[0] != "AGPL-3.0-only" {
+			t.Errorf("%s: nested child not extracted correctly: %+v", name, child)
+		}
+		if name == "json" {
+			if !strings.Contains(string(child.RawJSON), `"child"`) || strings.Contains(string(child.RawJSON), `"grandchild"`) || !strings.Contains(string(byName["grandchild"].RawJSON), `"grandchild"`) {
+				t.Errorf("json: nested RawJSON misaligned: child=%s grandchild=%s", child.RawJSON, byName["grandchild"].RawJSON)
+			}
+		}
+	}
+	comps, _ := ParseCycloneDX(jsonDoc)
+	for _, c := range comps {
+		if c.Name == "child" && (len(c.Dependencies) != 1 || !c.DepsDeclared) {
+			t.Errorf("nested component dependencies not resolved: %+v", c.Dependencies)
+		}
+	}
+}
+
+// #56: no per-level subtree copy
+func TestParseCycloneDX_DeepNestingRawJSONIsLinear(t *testing.T) {
+	const depth = 400
+	leaf := strings.Repeat("x", 100_000)
+	var b strings.Builder
+	b.WriteString(`{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[`)
+	for i := range depth {
+		fmt.Fprintf(&b, `{"type":"library","name":"n%d","version":"1",`, i)
+		if i == depth-1 {
+			fmt.Fprintf(&b, `"description":"%s"}`, leaf)
+		} else {
+			b.WriteString(`"components":[`)
+		}
+	}
+	for range depth - 1 {
+		b.WriteString(`]}`)
+	}
+	b.WriteString(`]}`)
+	data := []byte(b.String())
+	comps, err := ParseCycloneDX(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(comps) != depth {
+		t.Fatalf("got %d components, want %d", len(comps), depth)
+	}
+	total := 0
+	for _, c := range comps {
+		total += cap(c.RawJSON) // retained memory, not just visible length
+		if !json.Valid(c.RawJSON) {
+			t.Fatalf("%s: invalid RawJSON %q", c.Name, c.RawJSON)
+		}
+	}
+	if total > 2*len(data) {
+		t.Errorf("RawJSON retains %d bytes for %d-byte input", total, len(data))
+	}
+}
+
+func TestCdxRawComponents_CutsNestedMember(t *testing.T) {
+	data := []byte(`{"Components":[
+		{"components":[{"name":"a"}], "name":"first"},
+		{"name":"mid", "COMPONENTS":[{"name":"b"}], "version":"2"},
+		{"name":"last", "components":[{"name":"c"}]},
+		null
+	]}`)
+	raws, err := cdxRawComponents(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`{"name":"first"}`, `{"name":"mid","version":"2"}`, `{"name":"last"}`, ``}
+	if len(raws) != len(want) {
+		t.Fatalf("got %d raws, want %d", len(raws), len(want))
+	}
+	for i, r := range raws {
+		var compact bytes.Buffer
+		if len(r.raw) > 0 {
+			if err := json.Compact(&compact, r.raw); err != nil {
+				t.Fatalf("raw %d invalid: %q", i, r.raw)
+			}
+		}
+		if compact.String() != want[i] {
+			t.Errorf("raw %d = %q, want %q", i, compact.String(), want[i])
+		}
+		if i < 3 && (len(r.nested) != 1 || !strings.Contains(string(r.nested[0].raw), `"name"`)) {
+			t.Errorf("raw %d nested = %+v", i, r.nested)
+		}
 	}
 }

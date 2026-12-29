@@ -4,7 +4,8 @@ SBOM Comparison
                         Before                  After
 File:                   cyclonedx-before.json   cyclonedx-after.json
 File Size:              921 B                   1 KB
-Format:                 (none)                  (none)
+Format:                 CycloneDX 1.4           CycloneDX 1.4
+Generator:              (none)                  (none)
 OS:                     (none)                  (none)
 Source:                 (none)                  (none)
 Source Type:            (none)                  (none)
@@ -30,7 +31,7 @@ Key Findings:
     - old-package 1.0.0
 
 📊 Drift Summary:
-  📦 Version drift:   1 components
+  📦 Version drift:   1 component
 
 + Added (1):
   + new-package 2.0.0
@@ -45,5 +46,5 @@ Key Findings:
 
 
 ❌ Policy Errors (1):
-  [deny_licenses] new-package: denied license Apache-2.0
+  [deny_licenses] new-package: added with denied license Apache-2.0
 

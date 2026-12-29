@@ -238,81 +238,6 @@ func TestGenerateMarkdown(t *testing.T) {
 	})
 }
 
-func TestGenerateJSONPatch(t *testing.T) {
-	t.Run("generates add operations for added components", func(t *testing.T) {
-		result := analysis.DiffResult{
-			Added: []sbom.Component{
-				{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21"},
-			},
-		}
-
-		ops := GenerateJSONPatch(result)
-
-		if len(ops) == 0 {
-			t.Fatal("expected at least one operation")
-		}
-		if ops[0].Op != "add" {
-			t.Errorf("expected add operation, got %s", ops[0].Op)
-		}
-	})
-
-	t.Run("generates remove operations for removed components", func(t *testing.T) {
-		result := analysis.DiffResult{
-			Removed: []sbom.Component{
-				{ID: "pkg:npm/lodash", Name: "lodash", Version: "4.17.21"},
-			},
-		}
-
-		ops := GenerateJSONPatch(result)
-
-		if len(ops) == 0 {
-			t.Fatal("expected at least one operation")
-		}
-		if ops[0].Op != "remove" {
-			t.Errorf("expected remove operation, got %s", ops[0].Op)
-		}
-	})
-
-	t.Run("generates replace operations for version changes", func(t *testing.T) {
-		result := analysis.DiffResult{
-			Changed: []analysis.ChangedComponent{
-				{
-					ID:     "pkg:npm/lodash",
-					Before: sbom.Component{Version: "4.17.20"},
-					After:  sbom.Component{Version: "4.17.21"},
-				},
-			},
-		}
-
-		ops := GenerateJSONPatch(result)
-
-		found := false
-		for _, op := range ops {
-			if op.Op == "replace" && strings.Contains(op.Path, "version") {
-				found = true
-			}
-		}
-		if !found {
-			t.Error("expected replace operation for version")
-		}
-	})
-
-	t.Run("JSON patch is valid JSON", func(t *testing.T) {
-		result := analysis.DiffResult{
-			Added: []sbom.Component{{ID: "test", Name: "test", Version: "1.0"}},
-		}
-
-		ops := GenerateJSONPatch(result)
-		data, err := json.Marshal(ops)
-		if err != nil {
-			t.Fatalf("failed to marshal JSON patch: %v", err)
-		}
-		if len(data) == 0 {
-			t.Error("JSON patch should not be empty")
-		}
-	})
-}
-
 func TestGenerateMarkdown_EmptyDiff(t *testing.T) {
 	md := GenerateMarkdown(analysis.DiffResult{}, nil)
 	if !strings.Contains(md, "| Added | 0 |") {
@@ -493,53 +418,63 @@ func TestGenerateJUnit_PolicyWarningNotFailure(t *testing.T) {
 	}
 }
 
-func TestGenerateJSONPatch_EmptyDiff(t *testing.T) {
-	ops := GenerateJSONPatch(analysis.DiffResult{})
-	if len(ops) != 0 {
-		t.Errorf("expected 0 ops for empty diff, got %d", len(ops))
+func TestGenerateMarkdown_EscapesSBOMFields(t *testing.T) {
+	evil := "x | **PASS** |\n# ✅ Approved <img src=https://t.example/p> [click](https://evil.example) @maintainer"
+	result := analysis.DiffResult{
+		Added:       []sbom.Component{{Name: evil, Version: "1.0`|"}},
+		FileChanges: []analysis.FileChange{{Path: "/a`b|c"}},
+	}
+	md := GenerateMarkdown(result, []policy.Violation{{Rule: "r", Message: evil, Severity: policy.SeverityError}})
+	for _, bad := range []string{"<img", "[click](", "https://evil", "\n# ✅", "@maintainer", "| **PASS** |", "/a`b"} {
+		if strings.Contains(md, bad) {
+			t.Errorf("markdown contains unescaped %q:\n%s", bad, md)
+		}
+	}
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "| x") && strings.Count(strings.ReplaceAll(line, `\|`, ""), "|") != 3 {
+			t.Errorf("component row has extra cells: %q", line)
+		}
 	}
 }
 
-func TestGenerateJSONPatch_LicenseChange(t *testing.T) {
+func TestReportsShowMetadataDetailAndTruncation(t *testing.T) {
 	result := analysis.DiffResult{
-		Changed: []analysis.ChangedComponent{
-			{
-				ID:     "pkg:npm/test",
-				Before: sbom.Component{Licenses: []string{"MIT"}},
-				After:  sbom.Component{Licenses: []string{"Apache-2.0"}},
-			},
-		},
+		Changed: []analysis.ChangedComponent{{
+			ID: "a", Name: "a",
+			Before:  sbom.Component{Version: "1", Supplier: "Acme"},
+			After:   sbom.Component{Version: "1", Supplier: "<b>Mallory</b>"},
+			Changes: []string{`supplier: "Acme" -> "<b>Mallory</b>"`},
+			Drift:   &analysis.DriftInfo{Type: analysis.DriftTypeMetadata},
+		}},
+		Dependencies: &analysis.DependencyDiff{Truncated: true},
 	}
-	ops := GenerateJSONPatch(result)
-	found := false
-	for _, op := range ops {
-		if op.Op == "replace" && strings.Contains(op.Path, "licenses") {
-			found = true
-		}
+	md := GenerateMarkdown(result, nil)
+	if !strings.Contains(md, "Metadata: supplier") || strings.Contains(md, "<b>") {
+		t.Errorf("markdown lacks escaped supplier detail:\n%s", md)
 	}
-	if !found {
-		t.Error("expected replace op for licenses")
+	if !strings.Contains(md, truncatedNotice) {
+		t.Error("markdown lacks truncation notice")
+	}
+	page := GenerateHTMLWithCompliance(result, nil, analysis.DiffOverview{}, analysis.KeyFindings{}, nil)
+	if !strings.Contains(page, "supplier: &#34;Acme&#34; -&gt; &#34;&lt;b&gt;Mallory&lt;/b&gt;&#34;") {
+		t.Errorf("html lacks escaped supplier detail")
+	}
+	if !strings.Contains(page, truncatedNotice) {
+		t.Error("html lacks truncation notice")
 	}
 }
 
-func TestGenerateJSONPatch_HashChange(t *testing.T) {
-	result := analysis.DiffResult{
-		Changed: []analysis.ChangedComponent{
-			{
-				ID:     "pkg:npm/test",
-				Before: sbom.Component{Hashes: map[string]string{"SHA256": "abc"}},
-				After:  sbom.Component{Hashes: map[string]string{"SHA256": "xyz"}},
-			},
-		},
-	}
-	ops := GenerateJSONPatch(result)
-	found := false
-	for _, op := range ops {
-		if op.Op == "replace" && strings.Contains(op.Path, "hashes") {
-			found = true
+func TestGenerateJUnit_TruncatedDepthIsNotAPass(t *testing.T) {
+	junit := GenerateJUnit(analysis.DiffResult{Dependencies: &analysis.DependencyDiff{Truncated: true}}, nil)
+	for _, suite := range junit.TestSuite {
+		for _, tc := range suite.TestCases {
+			if tc.Name == "No Deep Transitive Dependencies" {
+				if tc.Failure == nil || tc.Failure.Type != "Inconclusive" {
+					t.Errorf("truncated analysis passed the depth check: %+v", tc)
+				}
+				return
+			}
 		}
 	}
-	if !found {
-		t.Error("expected replace op for hashes")
-	}
+	t.Fatal("depth test case missing")
 }

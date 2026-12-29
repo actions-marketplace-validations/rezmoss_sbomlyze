@@ -3,10 +3,13 @@ package analysis
 import (
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/rezmoss/sbomlyze/internal/sbom"
+	"github.com/rezmoss/sbomlyze/internal/textsafe"
 )
 
 // Stats holds SBOM statistics.
@@ -33,10 +36,10 @@ type Stats struct {
 
 // LicenseCategory groups license counts.
 type LicenseCategory struct {
-	Copyleft    int `json:"copyleft"`    // GPL, LGPL, AGPL, etc.
-	Permissive  int `json:"permissive"`  // MIT, BSD, Apache, etc.
+	Copyleft     int `json:"copyleft"`   // GPL, LGPL, AGPL, etc.
+	Permissive   int `json:"permissive"` // MIT, BSD, Apache, etc.
 	PublicDomain int `json:"public_domain"`
-	Unknown     int `json:"unknown"`
+	Unknown      int `json:"unknown"`
 }
 
 // ComputeStats calculates SBOM statistics.
@@ -77,8 +80,7 @@ func ComputeStats(comps []sbom.Component) Stats {
 			for _, lic := range c.Licenses {
 				stats.ByLicense[lic]++
 			}
-			category := CategorizeLicense(c.Licenses[0])
-			switch category {
+			switch licenseCategory(c.Licenses) {
 			case "copyleft":
 				licenseCategories.Copyleft++
 			case "permissive":
@@ -90,7 +92,8 @@ func ComputeStats(comps []sbom.Component) Stats {
 			}
 		}
 
-		if len(c.Hashes) > 0 {
+		// go h1/cargo are sha256: count as hashes
+		if len(c.DigestSet()) > 0 {
 			stats.WithHashes++
 		} else {
 			stats.WithoutHashes++
@@ -134,28 +137,116 @@ func ComputeStats(comps []sbom.Component) Stats {
 	return stats
 }
 
-// CategorizeLicense returns copyleft/permissive/public_domain/unknown.
-func CategorizeLicense(license string) string {
-	lic := strings.ToUpper(license)
+// licenseCategory: AND most restrictive, OR least (SPDX)
+func licenseCategory(lics []string) string {
+	best := "unknown"
+	for _, l := range lics {
+		best = moreRestrictive(best, expressionCategory(l))
+	}
+	return best
+}
 
-	copyleftPrefixes := []string{"GPL", "LGPL", "AGPL", "MPL", "EPL", "CPL", "CDDL", "EUPL"}
-	for _, prefix := range copyleftPrefixes {
-		if strings.Contains(lic, prefix) {
+var categoryRank = map[string]int{"public_domain": 1, "permissive": 2, "copyleft": 3}
+
+func moreRestrictive(a, b string) string {
+	if categoryRank[b] > categoryRank[a] {
+		return b
+	}
+	return a
+}
+
+// lessRestrictive: unknown alternatives ignored
+func lessRestrictive(a, b string) string {
+	switch {
+	case categoryRank[a] == 0:
+		return b
+	case categoryRank[b] == 0:
+		return a
+	case categoryRank[b] < categoryRank[a]:
+		return b
+	}
+	return a
+}
+
+// expressionCategory: precedence WITH, AND, OR
+func expressionCategory(expr string) string {
+	root, ok := sbom.ParseLicenseExpr(expr)
+	if !ok || root.Op == "" && !strings.ContainsAny(expr, "()") {
+		return CategorizeLicense(strings.TrimSpace(expr))
+	}
+	// iterative post-order: no recursion on deep nesting
+	cat := map[*sbom.LicenseNode]string{}
+	stack := []*sbom.LicenseNode{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		if n.Op == "" {
+			cat[n] = CategorizeLicense(n.ID())
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		l, r := n.Kids[0], n.Kids[1]
+		_, lok := cat[l]
+		_, rok := cat[r]
+		if !lok || !rok {
+			stack = append(stack, r, l)
+			continue
+		}
+		stack = stack[:len(stack)-1]
+		switch n.Op {
+		case "WITH": // exception keeps license category
+			cat[n] = cat[l]
+		case "AND":
+			cat[n] = moreRestrictive(cat[l], cat[r])
+		default:
+			cat[n] = lessRestrictive(cat[l], cat[r])
+		}
+	}
+	return cat[root]
+}
+
+var gplFamily = regexp.MustCompile(`^[AL]?GPL(V?[0-9][0-9.]*)?$`)
+
+// CategorizeLicense: Blue Oak list, else whole words
+func CategorizeLicense(license string) string {
+	id := strings.TrimSpace(license)
+	for _, pre := range []string{"LicenseRef-", "sha256:"} {
+		if len(id) > len(pre) && strings.EqualFold(id[:len(pre)], pre) {
+			id = id[len(pre):]
+		}
+	}
+	id = strings.TrimSuffix(id, "+") // SPDX "or later" suffix
+	if c, ok := blueOakCategory[strings.ToLower(id)]; ok {
+		return c
+	}
+
+	words := strings.FieldsFunc(strings.ToUpper(id), func(r rune) bool {
+		return (r < 'A' || r > 'Z') && (r < '0' || r > '9')
+	})
+	has := func(set ...string) bool {
+		for _, w := range words {
+			if slices.Contains(set, w) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, w := range words {
+		if gplFamily.MatchString(w) {
 			return "copyleft"
 		}
 	}
-
-	permissivePrefixes := []string{"MIT", "BSD", "APACHE", "ISC", "ZLIB", "UNLICENSE", "WTFPL", "CC0", "EXPAT", "X11"}
-	for _, prefix := range permissivePrefixes {
-		if strings.Contains(lic, prefix) {
-			return "permissive"
+	// GFDL: the FSF's copyleft license for documentation
+	if has("MPL", "EPL", "CPL", "CDDL", "EUPL", "GFDL", "OSL", "SLEEPYCAT", "SSPL") {
+		return "copyleft"
+	}
+	if has("MIT", "BSD", "0BSD", "APACHE", "ISC", "ZLIB", "X11", "EXPAT", "WTFPL", "UNLICENSE", "CC0") {
+		return "permissive"
+	}
+	for i, w := range words {
+		if w == "PUBLICDOMAIN" || w == "PD" || w == "PUBLIC" && i+1 < len(words) && words[i+1] == "DOMAIN" {
+			return "public_domain"
 		}
 	}
-
-	if strings.Contains(lic, "PUBLIC-DOMAIN") || strings.Contains(lic, "PUBLIC DOMAIN") || strings.Contains(lic, "PUBLICDOMAIN") {
-		return "public_domain"
-	}
-
 	return "unknown"
 }
 
@@ -173,52 +264,52 @@ func ExtractPURLType(purl string) string {
 
 // PrintStats prints SBOM statistics.
 func PrintStats(stats Stats) {
-	fmt.Printf("\n📦 SBOM Statistics\n")
-	fmt.Printf("==================\n\n")
+	textsafe.Printf("\n📦 SBOM Statistics\n")
+	textsafe.Printf("==================\n\n")
 
-	fmt.Printf("Total Components: %d\n\n", stats.TotalComponents)
+	textsafe.Printf("Total Components: %d\n\n", stats.TotalComponents)
 
 	if len(stats.ByType) > 0 {
-		fmt.Printf("By Package Type:\n")
+		textsafe.Printf("By Package Type:\n")
 		types := SortedKeys(stats.ByType)
 		for _, t := range types {
-			fmt.Printf("  %-12s %d\n", t, stats.ByType[t])
+			textsafe.Printf("  %-12s %d\n", t, stats.ByType[t])
 		}
 		fmt.Println()
 	}
 
-	fmt.Printf("Licenses:\n")
-	fmt.Printf("  With license:    %d\n", stats.TotalComponents-stats.WithoutLicense)
-	fmt.Printf("  Without license: %d\n", stats.WithoutLicense)
+	textsafe.Printf("Licenses:\n")
+	textsafe.Printf("  With license:    %d\n", stats.TotalComponents-stats.WithoutLicense)
+	textsafe.Printf("  Without license: %d\n", stats.WithoutLicense)
 	if len(stats.ByLicense) > 0 {
-		fmt.Printf("\n  Top Licenses:\n")
+		textsafe.Printf("\n  Top Licenses:\n")
 		licenses := SortedByValue(stats.ByLicense)
 		count := 0
 		for _, lic := range licenses {
 			if count >= 10 {
-				fmt.Printf("    ... and %d more\n", len(licenses)-10)
+				textsafe.Printf("    ... and %d more\n", len(licenses)-10)
 				break
 			}
-			fmt.Printf("    %-30s %d\n", lic, stats.ByLicense[lic])
+			textsafe.Printf("    %-30s %d\n", lic, stats.ByLicense[lic])
 			count++
 		}
 	}
 	fmt.Println()
 
-	fmt.Printf("Integrity:\n")
-	fmt.Printf("  With hashes:    %d\n", stats.WithHashes)
-	fmt.Printf("  Without hashes: %d\n", stats.WithoutHashes)
+	textsafe.Printf("Integrity:\n")
+	textsafe.Printf("  With hashes:    %d\n", stats.WithHashes)
+	textsafe.Printf("  Without hashes: %d\n", stats.WithoutHashes)
 	fmt.Println()
 
-	fmt.Printf("Dependencies:\n")
-	fmt.Printf("  Components with deps: %d\n", stats.WithDependencies)
-	fmt.Printf("  Total dep relations:  %d\n", stats.TotalDependencies)
+	textsafe.Printf("Dependencies:\n")
+	textsafe.Printf("  Components with deps: %d\n", stats.WithDependencies)
+	textsafe.Printf("  Total dep relations:  %d\n", stats.TotalDependencies)
 	fmt.Println()
 
 	if stats.DuplicateCount > 0 {
-		fmt.Printf("⚠️  Duplicates Found: %d\n", stats.DuplicateCount)
+		textsafe.Printf("⚠️  Duplicates Found: %d\n", stats.DuplicateCount)
 		for _, d := range stats.Duplicates {
-			fmt.Printf("  %s: %v\n", d.Name, d.Versions)
+			textsafe.Printf("  %s: %v\n", d.Name, d.Versions)
 		}
 		fmt.Println()
 	}
@@ -239,7 +330,10 @@ func SortedByValue(m map[string]int) []string {
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		return m[keys[i]] > m[keys[j]]
+		if m[keys[i]] != m[keys[j]] {
+			return m[keys[i]] > m[keys[j]]
+		}
+		return keys[i] < keys[j] // ties by name, deterministic
 	})
 	return keys
 }
@@ -268,18 +362,42 @@ func ComputeDiffOverview(file1, file2 string, comps1, comps2 []sbom.Component, i
 		size2 = fi.Size()
 	}
 
+	pkgs1, files1 := packagesOnly(comps1)
+	pkgs2, files2 := packagesOnly(comps2)
+	// CycloneDX lists files as components: count them as files
+	if info1.FilesCount == 0 {
+		info1.FilesCount = files1
+	}
+	if info2.FilesCount == 0 {
+		info2.FilesCount = files2
+	}
 	return DiffOverview{
 		Before: SBOMSide{
 			FileName: file1,
 			FileSize: size1,
 			Info:     info1,
-			Stats:    ComputeStats(comps1),
+			Stats:    ComputeStats(pkgs1),
 		},
 		After: SBOMSide{
 			FileName: file2,
 			FileSize: size2,
 			Info:     info2,
-			Stats:    ComputeStats(comps2),
+			Stats:    ComputeStats(pkgs2),
 		},
 	}
+}
+
+// packagesOnly: drop file/OS evidence; count file entries
+func packagesOnly(comps []sbom.Component) ([]sbom.Component, int) {
+	out := make([]sbom.Component, 0, len(comps))
+	files := 0
+	for _, c := range comps {
+		switch {
+		case c.Type == "file":
+			files++
+		case !c.IsEvidence():
+			out = append(out, c)
+		}
+	}
+	return out, files
 }

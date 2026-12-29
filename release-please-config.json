@@ -14,12 +14,9 @@
         {
           "type": "generic",
           "path": "action/lib/action.js"
-        },
-        {
-          "type": "generic",
-          "path": ".github/workflows/marketplace-smoke.yml"
         }
       ]
     }
-  }
+  },
+  "bump-minor-pre-major": true
 }

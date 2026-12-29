@@ -1,40 +1,45 @@
 package policy
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/rezmoss/sbomlyze/internal/analysis"
 	"github.com/rezmoss/sbomlyze/internal/compliance"
+	"github.com/rezmoss/sbomlyze/internal/sbom"
 )
 
-// Policy defines SBOM diff rules.
+// Policy defines SBOM diff rules. doc tags feed the website.
 type Policy struct {
-	// Component count limits
-	MaxAdded   int `json:"max_added,omitempty"`
-	MaxRemoved int `json:"max_removed,omitempty"`
-	MaxChanged int `json:"max_changed,omitempty"`
+	MaxAdded   int `json:"max_added,omitempty" doc:"Maximum new components allowed (0 = unlimited)"`
+	MaxRemoved int `json:"max_removed,omitempty" doc:"Maximum removed components allowed"`
+	MaxChanged int `json:"max_changed,omitempty" doc:"Maximum changed packages allowed"`
 
-	// License rules
-	DenyLicenses    []string `json:"deny_licenses,omitempty"`
-	RequireLicenses bool     `json:"require_licenses,omitempty"`
+	DenyLicenses    []string `json:"deny_licenses,omitempty" doc:"Forbidden license identifiers, in added packages or newly on changed ones (also inside AND/OR expressions)"`
+	RequireLicenses bool     `json:"require_licenses,omitempty" doc:"Require all added components to have licenses"`
 
-	// Duplicate detection
-	DenyDuplicates bool `json:"deny_duplicates,omitempty"`
+	DenyDuplicates bool `json:"deny_duplicates,omitempty" doc:"Fail if duplicate packages exist in the result"`
 
-	// Integrity/Security rules
-	DenyIntegrityDrift bool `json:"deny_integrity_drift,omitempty"` // Fail if hash changed without version
-	MaxDepth           int  `json:"max_depth,omitempty"`            // Fail if new transitive deps at depth >= N
+	DenyDowngrades     bool `json:"deny_downgrades,omitempty" doc:"Fail if a package version went down (per-ecosystem ordering)"`
+	DenyIntegrityDrift bool `json:"deny_integrity_drift,omitempty" doc:"Fail if a package digest changed without a version change"`
+	MaxDepth           int  `json:"max_depth,omitempty" doc:"Fail if new transitive dependencies reach depth >= N"`
+	// fail on same-ver owned-file changes; config skipped
+	DenyOwnedFileDrift          bool `json:"deny_owned_file_drift,omitempty" doc:"Fail if a package kept its version while files it owns changed (Syft JSON, SPDX)"`
+	OwnedFileDriftIncludeConfig bool `json:"owned_file_drift_include_config,omitempty" doc:"Also fail deny_owned_file_drift on dpkg config files"`
 
 	// Warning rules - these produce warnings, not failures
-	WarnSupplierChange bool `json:"warn_supplier_change,omitempty"` // Warn if supplier/author changed
-	WarnNewTransitive  bool `json:"warn_new_transitive,omitempty"`  // Warn on any new transitive deps
+	WarnSupplierChange bool `json:"warn_supplier_change,omitempty" doc:"Warn, not fail, if a supplier or author changed"`
+	WarnNewTransitive  bool `json:"warn_new_transitive,omitempty" doc:"Warn on any new transitive dependencies"`
 
-	// Compliance score rules - enforce minimum SBOM quality scores (0-100)
-	MinNTIAScore         int `json:"min_ntia_score,omitempty"`         // Fail if NTIA score < N
-	MinCISAScore         int `json:"min_cisa_score,omitempty"`         // Fail if CISA score < N
-	MinBSIScore          int `json:"min_bsi_score,omitempty"`          // Fail if BSI TR-03183 score < N
-	MinOverallCompliance int `json:"min_overall_compliance,omitempty"` // Fail if overall compliance < N
+	MinNTIAScore         int `json:"min_ntia_score,omitempty" doc:"Fail below this NTIA score (0-100)"`
+	MinCISAScore         int `json:"min_cisa_score,omitempty" doc:"Fail below this CISA score (0-100)"`
+	MinBSIScore          int `json:"min_bsi_score,omitempty" doc:"Fail below this BSI TR-03183 score (0-100)"`
+	MinOverallCompliance int `json:"min_overall_compliance,omitempty" doc:"Fail below this overall compliance score (0-100)"`
 }
 
 type Severity string
@@ -54,10 +59,60 @@ type Violation struct {
 // Load parses a policy from JSON.
 func Load(data []byte) (Policy, error) {
 	var policy Policy
-	if err := json.Unmarshal(data, &policy); err != nil {
+	// unknown key = typo; a silent no-op gate is worse
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&policy); err != nil {
 		return Policy{}, err
 	}
+	if _, err := dec.Token(); err != io.EOF {
+		return Policy{}, fmt.Errorf("policy: trailing data after JSON object")
+	}
+	if err := policy.validate(); err != nil {
+		return Policy{}, fmt.Errorf("policy: %w", err)
+	}
 	return policy, nil
+}
+
+// validate: reject ignored or unmeetable values
+func (p Policy) validate() error {
+	for name, v := range map[string]int{"max_added": p.MaxAdded, "max_removed": p.MaxRemoved, "max_changed": p.MaxChanged, "max_depth": p.MaxDepth} {
+		if v < 0 {
+			return fmt.Errorf("%s must be >= 0, got %d", name, v)
+		}
+	}
+	for name, v := range map[string]int{"min_ntia_score": p.MinNTIAScore, "min_cisa_score": p.MinCISAScore, "min_bsi_score": p.MinBSIScore, "min_overall_compliance": p.MinOverallCompliance} {
+		if v < 0 || v > 100 {
+			return fmt.Errorf("%s must be 0-100, got %d", name, v)
+		}
+	}
+	for _, l := range p.DenyLicenses {
+		if strings.TrimSpace(l) == "" {
+			return fmt.Errorf("deny_licenses has an empty entry")
+		}
+	}
+	return nil
+}
+
+// DiffOnlyRules: set rules needing two SBOMs
+func DiffOnlyRules(p Policy) []string {
+	var rules []string
+	for _, r := range []struct {
+		name string
+		set  bool
+	}{
+		{"max_added", p.MaxAdded > 0}, {"max_removed", p.MaxRemoved > 0}, {"max_changed", p.MaxChanged > 0},
+		{"deny_licenses", len(p.DenyLicenses) > 0}, {"require_licenses", p.RequireLicenses},
+		{"deny_duplicates", p.DenyDuplicates}, {"deny_downgrades", p.DenyDowngrades},
+		{"deny_integrity_drift", p.DenyIntegrityDrift}, {"max_depth", p.MaxDepth > 0},
+		{"deny_owned_file_drift", p.DenyOwnedFileDrift}, {"owned_file_drift_include_config", p.OwnedFileDriftIncludeConfig},
+		{"warn_supplier_change", p.WarnSupplierChange}, {"warn_new_transitive", p.WarnNewTransitive},
+	} {
+		if r.set {
+			rules = append(rules, r.name)
+		}
+	}
+	return rules
 }
 
 // Evaluate checks a diff against policy rules.
@@ -89,20 +144,39 @@ func Evaluate(policy Policy, result analysis.DiffResult) []Violation {
 	}
 
 	if len(policy.DenyLicenses) > 0 {
-		denySet := make(map[string]bool)
+		deny := make(map[string]bool)
 		for _, lic := range policy.DenyLicenses {
-			denySet[lic] = true
+			deny[sbom.LicenseKey(lic)] = true
 		}
-
-		for _, comp := range result.Added {
-			for _, lic := range comp.Licenses {
-				if denySet[lic] {
+		check := func(name, loc string, lics, before []string, verb string) {
+			had := sbom.LicenseIDs(before)
+			ids := sbom.LicenseIDs(lics)
+			for _, k := range slices.Sorted(maps.Keys(ids)) {
+				if _, old := had[k]; deny[k] && !old {
 					violations = append(violations, Violation{
 						Rule:     "deny_licenses",
-						Message:  fmt.Sprintf("%s: denied license %s", comp.Name, lic),
+						Message:  fmt.Sprintf("%s%s: %s denied license %s", name, atLocation(loc), verb, ids[k]),
 						Severity: SeverityError,
 					})
 				}
+			}
+		}
+		for _, comp := range result.Added {
+			check(comp.Name, "", comp.Licenses, nil, "added with")
+		}
+		for _, c := range result.Changed {
+			check(c.Name, c.Location, c.After.Licenses, c.Before.Licenses, "now has")
+		}
+	}
+
+	if policy.DenyDowngrades {
+		for _, c := range result.Changed {
+			if d := c.Drift; d != nil && d.Direction == analysis.DirectionDowngrade && !c.Before.IsEvidence() {
+				violations = append(violations, Violation{
+					Rule:     "deny_downgrades",
+					Message:  fmt.Sprintf("%s%s: downgraded %s -> %s", c.Name, atLocation(c.Location), d.VersionFrom, d.VersionTo),
+					Severity: SeverityError,
+				})
 			}
 		}
 	}
@@ -135,12 +209,43 @@ func Evaluate(policy Policy, result analysis.DiffResult) []Violation {
 				if changed.Drift != nil && changed.Drift.Type == analysis.DriftTypeIntegrity {
 					violations = append(violations, Violation{
 						Rule:     "deny_integrity_drift",
-						Message:  fmt.Sprintf("%s: hash changed without version change", changed.Name),
+						Message:  fmt.Sprintf("%s%s: hash changed without version change", changed.Name, atLocation(changed.Location)),
 						Severity: SeverityError,
 					})
 				}
 			}
 		}
+	}
+
+	if policy.DenyOwnedFileDrift {
+		for _, d := range result.OwnedFileDrift {
+			files := d.GatedFiles(policy.OwnedFileDriftIncludeConfig)
+			if len(files) == 0 {
+				continue
+			}
+			paths := make([]string, 0, min(len(files), 5))
+			for _, f := range files[:min(len(files), 5)] {
+				paths = append(paths, f.Change+" "+f.Path)
+			}
+			msg := fmt.Sprintf("%s %s: %d owned files changed without a version change (%s", d.Name, d.Version, len(files), strings.Join(paths, ", "))
+			if len(files) > len(paths) {
+				msg += fmt.Sprintf(", +%d more", len(files)-len(paths))
+			}
+			violations = append(violations, Violation{
+				Rule:     "deny_owned_file_drift",
+				Message:  msg + ")",
+				Severity: SeverityError,
+			})
+		}
+	}
+
+	if (policy.MaxDepth > 0 || policy.WarnNewTransitive) && result.Dependencies != nil && result.Dependencies.Truncated {
+		// fail closed on partial graph
+		violations = append(violations, Violation{
+			Rule:     "dependency_graph_too_large",
+			Message:  "dep graph too large; transitive rules unverified",
+			Severity: SeverityError,
+		})
 	}
 
 	if policy.MaxDepth > 0 && result.Dependencies != nil && result.Dependencies.DepthSummary != nil {
@@ -160,8 +265,16 @@ func Evaluate(policy Policy, result analysis.DiffResult) []Violation {
 	}
 
 	if policy.WarnSupplierChange {
+		// gained/lost: not in diff, still warned
+		for _, sp := range result.SupplierPresence {
+			violations = append(violations, Violation{
+				Rule:     "warn_supplier_change",
+				Message:  fmt.Sprintf("%s: supplier %q -> %q", sp.Name, sp.Before, sp.After),
+				Severity: SeverityWarning,
+			})
+		}
 		for _, changed := range result.Changed {
-			if changed.Before.Supplier != changed.After.Supplier &&
+			if sbom.SupplierKey(changed.Before.Supplier) != sbom.SupplierKey(changed.After.Supplier) &&
 				(changed.Before.Supplier != "" || changed.After.Supplier != "") {
 				violations = append(violations, Violation{
 					Rule:     "warn_supplier_change",
@@ -260,4 +373,11 @@ func HasErrors(violations []Violation) bool {
 		}
 	}
 	return false
+}
+
+func atLocation(loc string) string {
+	if loc == "" {
+		return ""
+	}
+	return " @ " + loc
 }

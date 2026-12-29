@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"os"
 )
 
@@ -17,27 +18,15 @@ func PrintUsage() {
 	fmt.Fprintf(os.Stderr, "  Two files:    sbomlyze <sbom1> <sbom2> [...]  - Show diff\n\n")
 	fmt.Fprintf(os.Stderr, "Use - in place of one SBOM path to read it from standard input.\n\n")
 	fmt.Fprintf(os.Stderr, "Options:\n")
-	fmt.Fprintf(os.Stderr, "  -i, --interactive   Interactive TUI explorer\n")
-	fmt.Fprintf(os.Stderr, "  -web, --web         Start web UI server\n")
-	fmt.Fprintf(os.Stderr, "  --port <port>       Web server port (default 8080)\n")
-	fmt.Fprintf(os.Stderr, "  --json              Output in JSON format (shortcut for --format json)\n")
-	fmt.Fprintf(os.Stderr, "  --format <format>   Output format: text, json, sarif, junit, markdown, html, patch\n")
-	fmt.Fprintf(os.Stderr, "  --policy <file>     Policy file for CI checks\n")
-	fmt.Fprintf(os.Stderr, "  --strict            Fail on parse warnings\n")
-	fmt.Fprintf(os.Stderr, "  --tolerant          Continue on parse warnings (default)\n")
-	fmt.Fprintf(os.Stderr, "  --no-pager          Disable automatic paging of output\n")
-	fmt.Fprintf(os.Stderr, "  --to <format>       Target format for convert: cyclonedx (cdx), spdx, syft\n")
-	fmt.Fprintf(os.Stderr, "  -o, --output <file> Output file for convert (default: stdout)\n")
-	fmt.Fprintf(os.Stderr, "  --version, -v       Show version information\n")
-	fmt.Fprintf(os.Stderr, "  --help, -h          Show this help message\n\n")
+	for _, o := range OptionDocs {
+		fmt.Fprintf(os.Stderr, "  %-19s %s\n", o.Flag, o.Desc)
+	}
+	fmt.Fprintf(os.Stderr, "\n")
 	fmt.Fprintf(os.Stderr, "Output Formats:\n")
-	fmt.Fprintf(os.Stderr, "  text      Human-readable text (default)\n")
-	fmt.Fprintf(os.Stderr, "  json      JSON for programmatic consumption\n")
-	fmt.Fprintf(os.Stderr, "  sarif     SARIF for GitHub Code Scanning\n")
-	fmt.Fprintf(os.Stderr, "  junit     JUnit XML for CI test results\n")
-	fmt.Fprintf(os.Stderr, "  markdown  Markdown for PR comments\n")
-	fmt.Fprintf(os.Stderr, "  html      Self-contained HTML for auditors and reports\n")
-	fmt.Fprintf(os.Stderr, "  patch     JSON Patch (RFC 6902) for automation\n\n")
+	for _, f := range OutputFormats {
+		fmt.Fprintf(os.Stderr, "  %-9s %s\n", f.Name, f.Summary)
+	}
+	fmt.Fprintf(os.Stderr, "\n")
 	fmt.Fprintf(os.Stderr, "Interactive Mode Keys:\n")
 	fmt.Fprintf(os.Stderr, "  ↑/↓, j/k    Navigate components\n")
 	fmt.Fprintf(os.Stderr, "  Enter       View component details\n")
@@ -66,15 +55,21 @@ func PrintUsage() {
 }
 
 func PrintWarnings(warnings []ParseWarning) {
-	if len(warnings) > 0 {
-		fmt.Printf("\n⚠️  Parse Warnings (%d):\n", len(warnings))
-		for _, w := range warnings {
-			if w.Field != "" {
-				fmt.Printf("  [%s] %s (field: %s)\n", w.File, w.Message, w.Field)
-			} else {
-				fmt.Printf("  [%s] %s\n", w.File, w.Message)
-			}
-		}
-		fmt.Println()
+	PrintWarningsTo(os.Stdout, warnings)
+}
+
+// PrintWarningsTo: stderr for formats stdout can't carry
+func PrintWarningsTo(w io.Writer, warnings []ParseWarning) {
+	if len(warnings) == 0 {
+		return
 	}
+	_, _ = fmt.Fprintf(w, "\n⚠️  Parse Warnings (%d):\n", len(warnings))
+	for _, pw := range warnings {
+		if pw.Field != "" {
+			_, _ = fmt.Fprintf(w, "  [%s] %s (field: %s)\n", pw.File, pw.Message, pw.Field)
+		} else {
+			_, _ = fmt.Fprintf(w, "  [%s] %s\n", pw.File, pw.Message)
+		}
+	}
+	_, _ = fmt.Fprintln(w)
 }

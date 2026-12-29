@@ -1,7 +1,10 @@
 package sbom
 
 import (
+	"errors"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -138,10 +141,11 @@ func TestParseSyft_MalformedArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	comps, err := ParseSyft(data)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	var skipped *SkippedError
+	if !errors.As(err, &skipped) || skipped.Count != 1 {
+		t.Fatalf("want SkippedError for 1 artifact, got %v", err)
 	}
-	// Should skip the malformed string artifact and parse the 2 good ones
+	// good ones parsed; skip reported
 	if len(comps) != 2 {
 		t.Errorf("expected 2 components (skipping malformed), got %d", len(comps))
 	}
@@ -319,9 +323,9 @@ func TestParseSyft_Hashes(t *testing.T) {
 	for _, c := range comps {
 		switch c.Name {
 		case "busybox":
-			// rpm-db-entry: metadata.files[0].digest
-			if v, ok := c.Hashes["SHA256"]; !ok || v != "abc123def456" {
-				t.Errorf("busybox: expected SHA256=abc123def456, got %v", c.Hashes)
+			// rpm file digest is not a package hash
+			if len(c.Hashes) != 0 {
+				t.Errorf("busybox: a file digest must not become a package hash, got %v", c.Hashes)
 			}
 		case "musl":
 			// java-archive: metadata.digest[]
@@ -387,7 +391,6 @@ func TestParseSyft_Language(t *testing.T) {
 	}
 }
 
-
 func TestParseSyft_MaintainerAsSupplier(t *testing.T) {
 	data := []byte(`{
 		"artifacts": [
@@ -415,5 +418,58 @@ func TestParseSyft_MaintainerAsSupplier(t *testing.T) {
 		if got := c.Supplier; got != want[c.Name] {
 			t.Errorf("%s: supplier=%q, want %q", c.Name, got, want[c.Name])
 		}
+	}
+}
+
+func TestSyftDependencyDirection(t *testing.T) {
+	data, err := os.ReadFile(testdataPath("real-syft-alpine.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	comps, _, err := ParseSyftWithInfo(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := map[string][]string{}
+	for _, c := range comps {
+		deps[c.Name] = c.Dependencies
+	}
+	// real syft: {parent: musl, child: libssl3, dependency-of}
+	if !slices.ContainsFunc(deps["libssl3"], func(id string) bool { return strings.Contains(id, "/musl") }) {
+		t.Errorf("libssl3 must depend on musl: %v", deps["libssl3"])
+	}
+	if slices.ContainsFunc(deps["musl"], func(id string) bool { return strings.Contains(id, "/libssl3") }) {
+		t.Errorf("musl must not depend on libssl3: %v", deps["musl"])
+	}
+}
+
+func TestParseSyft_ReportsSkippedArtifacts(t *testing.T) {
+	data := []byte(`{"descriptor":{"name":"syft"},"schema":{"version":"16.0.0"},"artifacts":[
+		{"id":"a","name":"good","version":"1"},
+		{"id":"b","name":"bad","version":"1","licenses":"GPL-3.0"},
+		{"id":"c","name":"bad2","locations":{}}
+	]}`)
+	comps, _, err := ParseSyftWithInfo(data)
+	var skipped *SkippedError
+	if !errors.As(err, &skipped) || skipped.Count != 2 {
+		t.Fatalf("want SkippedError with 2 artifacts, got %v", err)
+	}
+	if len(comps) != 1 || comps[0].Name != "good" {
+		t.Errorf("valid artifacts must still be returned, got %+v", comps)
+	}
+}
+
+func TestParseSyft_NullArtifactIsSkipped(t *testing.T) {
+	data := []byte(`{"descriptor":{"name":"syft"},"schema":{"version":"16.0.0"},"artifacts":[{"id":"a","name":"good","version":"1"}, null, 7]}`)
+	comps, _, err := ParseSyftWithInfo(data)
+	var skipped *SkippedError
+	if !errors.As(err, &skipped) || skipped.Count != 2 {
+		t.Fatalf("null and number artifacts must be reported, got %v", err)
+	}
+	if len(comps) != 1 || comps[0].Name != "good" {
+		t.Errorf("comps = %+v", comps)
+	}
+	if !strings.Contains(err.Error(), "artifact 1 is a JSON null") {
+		t.Errorf("message = %q", err)
 	}
 }

@@ -431,6 +431,33 @@ func TestFormatPatch(t *testing.T) {
 	}
 }
 
+func TestUnknownOutputFormat(t *testing.T) {
+	_, stderr, exitCode := runCLI(
+		testdataPath("cyclonedx-before.json"),
+		testdataPath("cyclonedx-before.json"),
+		"--format", "not-a-format",
+	)
+	if exitCode != 1 {
+		t.Fatalf("expected exit code 1, got %d", exitCode)
+	}
+	if !strings.Contains(stderr, `unknown output format "not-a-format"`) {
+		t.Fatalf("expected unknown-format error, got: %s", stderr)
+	}
+}
+
+func TestDiffOutputFormatRequiresTwoSBOMs(t *testing.T) {
+	_, stderr, exitCode := runCLI(
+		testdataPath("cyclonedx-before.json"),
+		"--format", "sarif",
+	)
+	if exitCode != 1 {
+		t.Fatalf("expected exit code 1, got %d", exitCode)
+	}
+	if !strings.Contains(stderr, `output format "sarif" requires two SBOMs`) {
+		t.Fatalf("expected single-SBOM format error, got: %s", stderr)
+	}
+}
+
 func TestPolicyPass(t *testing.T) {
 	_, _, exitCode := runCLI(
 		testdataPath("cyclonedx-before.json"),
@@ -811,5 +838,163 @@ func TestConvertStdoutIsValidJSON(t *testing.T) {
 	var result interface{}
 	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
 		t.Fatalf("stdout is not valid JSON: %v", err)
+	}
+}
+
+// #59: malformed Syft artifact must not vanish
+func TestSyftMalformedArtifact(t *testing.T) {
+	doc := `{"descriptor":{"name":"syft","version":"1.0.0"},"schema":{"version":"16.0.0"},"source":{"type":"image","metadata":{}},
+"artifacts":[
+ {"id":"a","name":"good","version":"1.0","type":"npm","purl":"pkg:npm/good@1.0"},
+ {"id":"b","name":"hidden","version":"1.0","type":"npm","licenses":"GPL-3.0"}
+]}`
+	path := filepath.Join(t.TempDir(), "syft.json")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, stderr, code := runCLI(path, "--strict", "--no-pager")
+	if code == 0 || !strings.Contains(stderr, "skipped 1 malformed artifact") {
+		t.Errorf("strict: want skip failure, got %d %q", code, stderr)
+	}
+
+	stdout, _, code := runCLI(path, "--tolerant", "--no-pager")
+	if code != 0 || !strings.Contains(stdout, "Total Components: 1") || !strings.Contains(stdout, "Parse Warnings") {
+		t.Errorf("tolerant: want 1 comp + warning, got %d:\n%s", code, stdout)
+	}
+}
+
+// structured formats: warnings to stderr
+func TestStructuredFormatsReportParseWarnings(t *testing.T) {
+	doc := `{"descriptor":{"name":"syft","version":"1.0.0"},"schema":{"version":"16.0.0"},"source":{"type":"image","metadata":{}},
+"artifacts":[{"id":"a","name":"good","version":"1.0","type":"npm"},null]}`
+	path := filepath.Join(t.TempDir(), "syft.json")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"markdown", "html", "sarif", "junit", "patch"} {
+		stdout, stderr, _ := runCLI(path, path, "--format", format, "--tolerant", "--no-pager")
+		if !strings.Contains(stderr, "Parse Warnings") {
+			t.Errorf("%s: warnings missing from stderr", format)
+		}
+		if strings.Contains(stdout, "Parse Warnings") {
+			t.Errorf("%s: warnings leaked into report stdout", format)
+		}
+	}
+	_, stderr, _ := runCLI(path, "--format", "html", "--tolerant", "--no-pager")
+	if !strings.Contains(stderr, "Parse Warnings") {
+		t.Error("single-file html: warnings missing from stderr")
+	}
+}
+
+// same image, 3 formats: no diff (showcase)
+func TestCrossFormatSameImageNoDiff(t *testing.T) {
+	file := func(ext string) string {
+		return testdataPath(filepath.Join("showcase", "nginx-1.28.0-dec."+ext+".json"))
+	}
+	for _, pair := range [][2]string{{"syft", "cdx"}, {"syft", "spdx"}, {"cdx", "spdx"}} {
+		stdout, stderr, code := runCLI(file(pair[0]), file(pair[1]), "--no-pager")
+		if code != 0 || !strings.Contains(stdout, "No differences found") {
+			t.Errorf("%s vs %s: exit %d, stderr %q\n%s", pair[0], pair[1], code, stderr, firstLines(stdout, 15))
+		}
+	}
+}
+
+func firstLines(s string, n int) string {
+	lines := strings.SplitN(s, "\n", n+1)
+	return strings.Join(lines[:min(n, len(lines))], "\n")
+}
+
+func TestMissingInputIsFatalInTolerantMode(t *testing.T) {
+	for _, args := range [][]string{
+		{"nonexistent.json"},
+		{testdataPath("cyclonedx-before.json"), "nonexistent.json"},
+		{"nonexistent-a.json", "nonexistent-b.json", "--json"},
+	} {
+		stdout, stderr, exitCode := runCLI(append(args, "--no-pager")...)
+		if exitCode != 1 || !strings.Contains(stderr, "no such file") {
+			t.Errorf("%v: exit=%d stderr=%q, want read err", args, exitCode, stderr)
+		}
+		if strings.Contains(stdout, "No differences found") {
+			t.Errorf("%v: reported no differences for a missing input", args)
+		}
+	}
+}
+
+func TestMistypedFlagIsRejected(t *testing.T) {
+	_, stderr, exitCode := runCLI(testdataPath("cyclonedx-before.json"), "--polcy", testdataPath("test-policy.json"))
+	if exitCode != 1 || !strings.Contains(stderr, `unknown flag "--polcy"`) {
+		t.Fatalf("exit=%d stderr=%q", exitCode, stderr)
+	}
+}
+
+func TestConvertDashOutputWritesStdout(t *testing.T) {
+	stdout, stderr, exitCode := runCLI("convert", testdataPath("syft-sample.json"), "--to", "spdx", "-o", "-")
+	if exitCode != 0 || !json.Valid([]byte(stdout)) {
+		t.Fatalf("exit=%d stderr=%q", exitCode, stderr)
+	}
+	if _, err := os.Stat("-"); err == nil {
+		_ = os.Remove("-")
+		t.Fatal("created a file named -")
+	}
+}
+
+func TestStatsCountPackagesNotFileEntries(t *testing.T) {
+	stdout, stderr, exitCode := runCLI(testdataPath("real-cyclonedx-alpine.json"), "--json")
+	if exitCode != 0 {
+		t.Fatalf("exit=%d stderr=%s", exitCode, stderr)
+	}
+	var out struct {
+		Stats struct {
+			Total      int            `json:"total_components"`
+			ByType     map[string]int `json:"by_type"`
+			WithHashes int            `json:"with_hashes"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatal(err)
+	}
+	// 96 comps: 15 libs, 1 OS, 80 files
+	if out.Stats.Total != 15 || out.Stats.ByType["file"] != 0 || out.Stats.ByType["operating-system"] != 0 {
+		t.Errorf("stats=%+v, want 15 pkgs, no file/os", out.Stats)
+	}
+	if out.Stats.WithHashes != 0 {
+		t.Errorf("with_hashes=%d: file digests counted", out.Stats.WithHashes)
+	}
+}
+
+// README depth example: app is metadata.component
+func TestDependencyDepthFromDescribedComponent(t *testing.T) {
+	stdout, stderr, _ := runCLI(testdataPath("depth-root-before.cdx.json"), testdataPath("depth-root-after.cdx.json"), "--json")
+	var out struct {
+		Diff struct {
+			Dependencies struct {
+				TransitiveNew []struct {
+					Target string   `json:"target"`
+					Via    []string `json:"via"`
+					Depth  int      `json:"depth"`
+				} `json:"transitive_new"`
+				DepthSummary map[string]int `json:"depth_summary"`
+			} `json:"dependencies"`
+		} `json:"diff"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("%v; stderr=%s", err, stderr)
+	}
+	want := map[string]int{"pkg:npm/lodash": 2, "pkg:npm/underscore": 3, "pkg:npm/deep-lib": 4}
+	got := map[string]int{}
+	for _, d := range out.Diff.Dependencies.TransitiveNew {
+		got[d.Target] = d.Depth
+		if d.Via[0] != "pkg:npm/app" {
+			t.Errorf("%s via %v, want path from pkg:npm/app", d.Target, d.Via)
+		}
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s depth %d, want %d (all: %v)", k, got[k], v, got)
+		}
+	}
+	if s := out.Diff.Dependencies.DepthSummary; s["depth_2"] != 1 || s["depth_3_plus"] != 2 {
+		t.Errorf("depth_summary = %v", s)
 	}
 }

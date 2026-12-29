@@ -92,3 +92,49 @@ func TestWebWorkflow_UploadThenQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestLoopbackHostOnly(t *testing.T) {
+	h := loopbackHostOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	for host, want := range map[string]int{
+		"localhost:8080":  http.StatusOK,
+		"127.0.0.1:8080":  http.StatusOK,
+		"[::1]:8080":      http.StatusOK,
+		"localhost":       http.StatusOK,
+		"evil.example":    http.StatusForbidden,
+		"evil.example:80": http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != want {
+			t.Errorf("host %q: got %d, want %d", host, rr.Code, want)
+		}
+	}
+}
+
+func TestSecureHandlerBlocksCrossOriginUpload(t *testing.T) {
+	h := secureHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"cross-site fetch", map[string]string{"Sec-Fetch-Site": "cross-site", "Origin": "https://evil.example"}, http.StatusForbidden},
+		{"legacy browser cross origin", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+		{"same-origin page", map[string]string{"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost:8080"}, http.StatusOK},
+		{"non-browser client", nil, http.StatusOK},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/upload", nil)
+		req.Host = "localhost:8080"
+		for k, v := range tc.headers {
+			req.Header.Set(k, v)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, rr.Code, tc.want)
+		}
+	}
+}

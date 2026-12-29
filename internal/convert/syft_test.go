@@ -7,23 +7,24 @@ import (
 	"testing"
 
 	"github.com/rezmoss/sbomlyze/internal/sbom"
+	"github.com/rezmoss/sbomlyze/internal/version"
 )
 
 func sampleSyftComponents() []sbom.Component {
 	return []sbom.Component{
 		{
-			Name:    "busybox",
-			Version: "1.36.1-r15",
-			PURL:    "pkg:apk/alpine/busybox@1.36.1-r15?arch=x86_64",
-			BOMRef:  "busybox-ref",
-			Type:    "apk",
-			FoundBy: "apkdb-cataloger",
+			Name:     "busybox",
+			Version:  "1.36.1-r15",
+			PURL:     "pkg:apk/alpine/busybox@1.36.1-r15?arch=x86_64",
+			BOMRef:   "busybox-ref",
+			Type:     "apk",
+			FoundBy:  "apkdb-cataloger",
 			Language: "go",
 			Licenses: []string{"GPL-2.0-only"},
 			CPEs: []string{
 				"cpe:2.3:a:busybox:busybox:1.36.1-r15:*:*:*:*:*:*:*",
 			},
-			Locations: []string{"/lib/apk/db/installed"},
+			Locations:    []string{"/lib/apk/db/installed"},
 			Dependencies: []string{"dep-musl"},
 			ID:           "comp-busybox",
 		},
@@ -499,8 +500,8 @@ func TestWriteSyft_Descriptor(t *testing.T) {
 	if doc.Descriptor.Name != "sbomlyze" {
 		t.Errorf("Descriptor name = %q, want %q", doc.Descriptor.Name, "sbomlyze")
 	}
-	if doc.Descriptor.Version != "convert" {
-		t.Errorf("Descriptor version = %q, want %q", doc.Descriptor.Version, "convert")
+	if doc.Descriptor.Version != version.Short() {
+		t.Errorf("Descriptor version = %q, want %q", doc.Descriptor.Version, version.Short())
 	}
 }
 
@@ -774,5 +775,20 @@ func TestWriteSyft_EmptyLocationsAndLicenses(t *testing.T) {
 	}
 	if a.CPEs == nil {
 		t.Error("CPEs should be empty array, not null")
+	}
+}
+
+func TestWriteSyft_KeepsSourceVersionAndVersionID(t *testing.T) {
+	info := sbom.SBOMInfo{SourceName: "nginx", SourceType: "image", SourceVersion: "sha256:aaa", OSName: "debian", OSVersionID: "12.10"}
+	var buf bytes.Buffer
+	if err := WriteSyft(&buf, nil, info); err != nil {
+		t.Fatal(err)
+	}
+	_, got, err := sbom.ParseSyftWithInfo(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SourceVersion != "sha256:aaa" || got.OSVersionID != "12.10" {
+		t.Errorf("got %+v", got)
 	}
 }

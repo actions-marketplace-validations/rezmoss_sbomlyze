@@ -2,6 +2,8 @@ package web
 
 import (
 	"bytes"
+	"fmt"
+	"strings"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -172,6 +174,23 @@ func TestHandleUpload_CycloneDX(t *testing.T) {
 	}
 	if int(resp["components"].(float64)) != 3 {
 		t.Errorf("expected 3 components, got %v", resp["components"])
+	}
+}
+
+func TestHandleUpload_TooLarge(t *testing.T) {
+	resetState()
+	old := maxUploadBytes
+	maxUploadBytes = 1024
+	t.Cleanup(func() { maxUploadBytes = old })
+
+	req, err := createMultipartRequest(webTestdataPath("syft-sample.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	handleUpload(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413, got %d: %s", rr.Code, rr.Body.String())
 	}
 }
 
@@ -507,3 +526,166 @@ func TestHandleSearch_NoResults(t *testing.T) {
 	}
 }
 
+
+func TestTreeBuilderBoundsDenseCyclicGraph(t *testing.T) {
+	// dense cyclic graph, no roots
+	const n = 1000
+	compMap := make(map[string]sbom.Component, n)
+	ids := make([]string, n)
+	for i := range n {
+		ids[i] = fmt.Sprintf("c%d", i)
+		compMap[ids[i]] = sbom.Component{ID: ids[i], Name: ids[i]}
+	}
+	graph := make(map[string][]string, n)
+	for _, id := range ids {
+		graph[id] = ids
+	}
+	b := &treeBuilder{depGraph: graph, compMap: compMap, budget: maxTreeCost, onPath: map[string]bool{}}
+	count := 0
+	var walk func(TreeNode)
+	walk = func(node TreeNode) {
+		count++
+		for _, c := range node.Children {
+			if c.ID == node.ID {
+				t.Fatalf("node %s expanded as its own child", node.ID)
+			}
+			walk(c)
+		}
+	}
+	for _, id := range ids {
+		walk(b.node(compMap[id], 0))
+	}
+	if count > 2*n {
+		t.Errorf("tree expanded to %d nodes, budget ignored", count)
+	}
+}
+
+// partial Syft parse must warn the user
+func TestUploadPartialSyftReportsWarning(t *testing.T) {
+	doc := `{"descriptor":{"name":"syft","version":"1.0.0"},"schema":{"version":"16.0.0"},"source":{"type":"image","metadata":{}},
+"artifacts":[{"id":"a","name":"good","version":"1.0","type":"npm"},{"id":"b","name":"hidden","version":"1.0","licenses":"GPL-3.0"}]}`
+	path := filepath.Join(t.TempDir(), "syft.json")
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req, err := createMultipartRequest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	handleUpload(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("upload status %d: %s", rr.Code, rr.Body.String())
+	}
+	var up struct {
+		Components int      `json:"components"`
+		Warnings   []string `json:"warnings"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &up); err != nil {
+		t.Fatal(err)
+	}
+	if up.Components != 1 || len(up.Warnings) != 1 || !strings.Contains(up.Warnings[0], "skipped 1 malformed artifact") {
+		t.Errorf("upload response = %+v", up)
+	}
+
+	rr = httptest.NewRecorder()
+	handleGetStats(rr, httptest.NewRequest(http.MethodGet, "/api/stats", nil))
+	if !strings.Contains(rr.Body.String(), "skipped 1 malformed artifact") {
+		t.Errorf("stats must keep the warning for the UI: %s", rr.Body.String())
+	}
+}
+
+func TestHandleUpload_StatsExcludeFileEntries(t *testing.T) {
+	resetState()
+	req, err := createMultipartRequest(webTestdataPath("real-cyclonedx-alpine.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	handleUpload(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", rr.Code, rr.Body.String())
+	}
+	// 96 comps: 15 libs, 1 OS, 80 files
+	if got := state.Stats.TotalComponents; got != 15 {
+		t.Errorf("stats total = %d, want 15 packages", got)
+	}
+	if state.Stats.ByType["file"] != 0 || state.Stats.WithHashes != 0 {
+		t.Errorf("file entries counted: by_type=%v with_hashes=%d", state.Stats.ByType, state.Stats.WithHashes)
+	}
+}
+
+// SPDX upload keeps info, files, ownership
+func TestHandleUpload_SPDXInfoAndFiles(t *testing.T) {
+	resetState()
+	req, err := createMultipartRequest(webTestdataPath("real-spdx-alpine.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	handleUpload(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", rr.Code, rr.Body.String())
+	}
+	if state.Info.Format != "SPDX" || state.Info.SpecVersion == "" {
+		t.Errorf("info = %+v, want SPDX metadata", state.Info)
+	}
+	var resp struct {
+		Components int `json:"components"`
+		FilesCount int `json:"filesCount"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Components != state.Stats.TotalComponents {
+		t.Errorf("components = %d, stats = %d", resp.Components, state.Stats.TotalComponents)
+	}
+	if n := len(state.Info.Files); n != 80 || resp.FilesCount < n {
+		t.Errorf("filesCount=%d, SPDX files=%d, want 80", resp.FilesCount, n)
+	}
+	owned := 0
+	for _, f := range state.FileIndex.Files {
+		owned += len(f.ContainedBy)
+	}
+	if owned == 0 {
+		t.Error("no file ownership from SPDX CONTAINS relationships")
+	}
+}
+
+// owned+located file counts once; layers indexed
+func TestFileIndexOwnedAndLocatedFileCountsOnce(t *testing.T) {
+	comps := []sbom.Component{{ID: "a", Name: "a", Locations: []string{"/usr/lib/a.so"}, OwnedFiles: []string{"/usr/lib/a.so"}}}
+	inv := []sbom.FileEntry{{Path: "/usr/lib/a.so", Layer: "sha256:l1"}}
+	idx := buildFileIndexFromLocations(comps, buildCompIndex(comps), inv)
+	if got := len(idx.CompToFiles[0]); got != 1 {
+		t.Errorf("component files = %d, want 1", got)
+	}
+	if len(idx.Layers) != 1 || len(idx.LayerToFiles["sha256:l1"]) != 1 {
+		t.Errorf("layers = %+v, layer files = %v", idx.Layers, idx.LayerToFiles)
+	}
+}
+
+// relative loc + inventory path: one file
+func TestFileIndexNormalizesRelativeLocations(t *testing.T) {
+	comps := []sbom.Component{{ID: "a", Name: "a", Locations: []string{"node_modules/foo/package.json"}}}
+	inv := []sbom.FileEntry{{Path: "/node_modules/foo/package.json", Hashes: map[string]string{"SHA1": "aa"}}}
+	idx := buildFileIndexFromLocations(comps, buildCompIndex(comps), inv)
+	if idx.TotalFiles != 1 || len(idx.LocationRefs["/node_modules/foo/package.json"]) != 1 {
+		t.Errorf("files = %d, refs = %v", idx.TotalFiles, idx.LocationRefs)
+	}
+}
+
+// syft: relative file + loc: one file
+func TestSyftFileIndexNormalizesPaths(t *testing.T) {
+	data := []byte(`{"artifacts":[{"id":"p1","name":"foo","version":"1","type":"npm","locations":[{"path":"node_modules/foo/package.json"}]}],
+	  "files":[{"id":"f1","location":{"path":"node_modules/foo/package.json"}}],
+	  "artifactRelationships":[],"source":{"type":"directory","name":"x"},"descriptor":{"name":"syft"}}`)
+	comps, _, err := sbom.ParseDataWithInfo(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := buildFileIndex(data, comps, buildCompIndex(comps))
+	if idx == nil || idx.TotalFiles != 1 || len(idx.LocationRefs["/node_modules/foo/package.json"]) != 1 {
+		t.Fatalf("index = %+v", idx)
+	}
+}

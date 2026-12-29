@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
@@ -13,13 +14,13 @@ import (
 )
 
 type TreeNode struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
-	Version      string     `json:"version"`
-	Type         string     `json:"type"`
-	Children     []TreeNode `json:"children,omitempty"`
-	HasChildren  bool       `json:"hasChildren"`
-	ChildrenIDs  []string   `json:"childrenIds,omitempty"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Version     string     `json:"version"`
+	Type        string     `json:"type"`
+	Children    []TreeNode `json:"children,omitempty"`
+	HasChildren bool       `json:"hasChildren"`
+	ChildrenIDs []string   `json:"childrenIds,omitempty"`
 }
 
 type ComponentDetail struct {
@@ -36,13 +37,22 @@ type ComponentDetail struct {
 	FileCount    int               `json:"fileCount"`
 }
 
+// maxUploadBytes caps the whole upload request body. A var so tests can lower it.
+var maxUploadBytes int64 = 500 << 20
+
 func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	if err := r.ParseMultipartForm(500 << 20); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Upload too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Failed to parse form: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -60,29 +70,26 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var comps []sbom.Component
-	var info sbom.SBOMInfo
-
-	if sbom.IsCycloneDX(data) {
-		comps, info, err = sbom.ParseCycloneDXWithInfo(data)
-	} else if sbom.IsCycloneDXXML(data) {
-		comps, info, err = sbom.ParseCycloneDXXMLWithInfo(data)
-	} else if sbom.IsSyft(data) {
-		comps, info, err = sbom.ParseSyftWithInfo(data)
-	} else if sbom.IsSPDX(data) {
-		comps, err = sbom.ParseSPDXFromBytes(data)
-	} else {
-		http.Error(w, "Unknown SBOM format", http.StatusBadRequest)
-		return
+	// same parsing as CLI
+	var warnings []string
+	comps, info, err := sbom.ParseDataWithInfo(data)
+	if skipped := (*sbom.SkippedError)(nil); errors.As(err, &skipped) {
+		// keep parsed comps, warn it's partial
+		warnings = append(warnings, err.Error())
+		err = nil
 	}
-
 	if err != nil {
+		if err.Error() == "unknown SBOM format" {
+			http.Error(w, "Unknown SBOM format", http.StatusBadRequest)
+			return
+		}
 		http.Error(w, "Failed to parse SBOM: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
 	comps = sbom.NormalizeComponents(comps)
-	stats := analysis.ComputeStats(comps)
+	// stats: pkgs only; evidence kept for views
+	stats := analysis.ComputeStats(sbom.PackageComponents(comps))
 	depGraph := analysis.BuildDependencyGraph(comps)
 
 	relationships := info.RelationshipCounts
@@ -97,7 +104,9 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	if sbom.IsSyft(data) {
 		fileIdx = buildFileIndex(data, comps, compIndex)
 	} else {
-		fileIdx = buildFileIndexFromLocations(comps, compIndex)
+		// SPDX files + CDX file comps
+		_, inventory, _ := analysis.DiffInputs(comps, info.Files)
+		fileIdx = buildFileIndexFromLocations(comps, compIndex, inventory)
 	}
 
 	state.mu.Lock()
@@ -110,15 +119,19 @@ func handleUpload(w http.ResponseWriter, r *http.Request) {
 	state.CompIndex = compIndex
 	state.SearchIndex = searchIndex
 	state.FileIndex = fileIdx
+	state.Warnings = warnings
 	state.mu.Unlock()
 
 	resp := map[string]interface{}{
 		"success":    true,
-		"components": len(comps),
+		"components": stats.TotalComponents, // packages, as in the stats
 		"info":       info,
 	}
 	if fileIdx != nil {
 		resp["filesCount"] = fileIdx.TotalFiles
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -196,11 +209,11 @@ func handleGetTree(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(roots)
 	}
 
+	b := &treeBuilder{depGraph: state.DepGraph, compMap: compMap, budget: maxTreeCost, onPath: map[string]bool{}}
 	var treeNodes []TreeNode
 	for _, rootID := range roots {
 		if comp, ok := compMap[rootID]; ok {
-			node := buildTreeNode(comp, state.DepGraph, compMap, 0)
-			treeNodes = append(treeNodes, node)
+			treeNodes = append(treeNodes, b.node(comp, 0))
 		}
 	}
 
@@ -211,25 +224,46 @@ func handleGetTree(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func buildTreeNode(comp sbom.Component, depGraph map[string][]string, compMap map[string]sbom.Component, depth int) TreeNode {
+// tree budget: 1 per node + child IDs
+const maxTreeCost = 200_000
+
+// pre-expanded levels below each root
+const treeMaxDepth = 2
+
+type treeBuilder struct {
+	depGraph map[string][]string
+	compMap  map[string]sbom.Component
+	budget   int
+	onPath   map[string]bool // ancestors on current path, skips cycles
+}
+
+func (b *treeBuilder) node(comp sbom.Component, depth int) TreeNode {
+	deps := b.depGraph[comp.ID]
+	b.budget -= 1 + len(deps)
 	node := TreeNode{
 		ID:          comp.ID,
 		Name:        comp.Name,
 		Version:     comp.Version,
 		Type:        analysis.ExtractPURLType(comp.PURL),
-		ChildrenIDs: depGraph[comp.ID],
-		HasChildren: len(depGraph[comp.ID]) > 0,
+		ChildrenIDs: deps,
+		HasChildren: len(deps) > 0,
 	}
-
-	if depth < 2 && len(depGraph[comp.ID]) > 0 {
-		for _, childID := range depGraph[comp.ID] {
-			if childComp, ok := compMap[childID]; ok {
-				childNode := buildTreeNode(childComp, depGraph, compMap, depth+1)
-				node.Children = append(node.Children, childNode)
-			}
+	if depth >= treeMaxDepth || len(deps) == 0 {
+		return node
+	}
+	b.onPath[comp.ID] = true
+	defer delete(b.onPath, comp.ID)
+	for _, childID := range deps {
+		if b.budget <= 0 {
+			break
+		}
+		if b.onPath[childID] {
+			continue
+		}
+		if childComp, ok := b.compMap[childID]; ok {
+			node.Children = append(node.Children, b.node(childComp, depth+1))
 		}
 	}
-
 	return node
 }
 
@@ -249,6 +283,9 @@ func handleGetStats(w http.ResponseWriter, r *http.Request) {
 
 	if len(state.Relationships) > 0 {
 		response["relationships"] = state.Relationships
+	}
+	if len(state.Warnings) > 0 {
+		response["warnings"] = state.Warnings
 	}
 
 	if state.Stats.TotalComponents > 0 {
